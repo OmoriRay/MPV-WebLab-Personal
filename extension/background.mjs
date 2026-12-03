@@ -3,6 +3,10 @@ import {
     serializeSiteCookies,
 } from './cookie-export.mjs';
 
+const extensionApi = globalThis.browser ?? globalThis.chrome;
+const firefoxCookieStore = typeof extensionApi.runtime.getBrowserInfo === 'function'
+    ? 'firefox-default' : null;
+
 const SITES = [
     { site: 'youtube', queryDomain: 'youtube.com' },
     { site: 'bilibili', queryDomain: 'bilibili.com' },
@@ -68,6 +72,10 @@ function shouldSyncForCookieChange(site, cookie) {
         typeof cookie.name !== 'string') {
         return false;
     }
+    if (firefoxCookieStore && (cookie.storeId !== firefoxCookieStore ||
+        cookie.partitionKey || cookie.firstPartyDomain)) {
+        return false;
+    }
     const name = cookie.name.toLowerCase();
     return IMPORTANT_COOKIE_NAMES[site]?.has(name) === true ||
         (IMPORTANT_COOKIE_PATTERNS[site] || []).some(pattern =>
@@ -76,14 +84,14 @@ function shouldSyncForCookieChange(site, cookie) {
 
 async function readState(site) {
     const key = stateKey(site);
-    const values = await chrome.storage.local.get([key]);
+    const values = await extensionApi.storage.local.get([key]);
     return values[key] || {};
 }
 
 async function writeState(site, patch) {
     const current = await readState(site);
     const next = { site, ...current, ...patch };
-    await chrome.storage.local.set({ [stateKey(site)]: next });
+    await extensionApi.storage.local.set({ [stateKey(site)]: next });
     await refreshActionBadge();
     return next;
 }
@@ -100,7 +108,7 @@ function classifySyncError(error) {
         ? error.message
         : '同步失败';
     const normalized = message.toLowerCase();
-    if (/(native messaging|native host|host not found|本机同步程序|同步程序没有接受)/i
+    if (/(native messaging|native host|native application|host not found|本机同步程序|同步程序没有接受)/i
         .test(message)) {
         return {
             code: 'native-host',
@@ -130,11 +138,21 @@ function classifySyncError(error) {
 }
 
 async function refreshActionBadge() {
-    if (!chrome.action?.setBadgeText) {
+    try {
+        await updateActionBadge();
+    } catch {
+        // Badge rendering is best effort; durable requests must still reach
+        // their alarm and native host even if the action API rejects.
+        console.warn('MPV WebLab 状态图标刷新失败，后台同步继续。');
+    }
+}
+
+async function updateActionBadge() {
+    if (!extensionApi.action?.setBadgeText) {
         return;
     }
     const keys = SITES.map(entry => stateKey(entry.site));
-    const values = await chrome.storage.local.get(keys);
+    const values = await extensionApi.storage.local.get(keys);
     const states = keys.map(key => values[key]?.status || 'idle');
     let text = '';
     let color = '#6b7280';
@@ -157,9 +175,9 @@ async function refreshActionBadge() {
         title = 'MPV WebLab Cookie 已同步';
     }
     await Promise.all([
-        chrome.action.setBadgeText({ text }),
-        chrome.action.setBadgeBackgroundColor({ color }),
-        chrome.action.setTitle({ title }),
+        extensionApi.action.setBadgeText({ text }),
+        extensionApi.action.setBadgeBackgroundColor({ color }),
+        extensionApi.action.setTitle({ title }),
     ]);
 }
 
@@ -183,7 +201,7 @@ async function scheduleExport(
             forceNative: Boolean(forceNative || current.forceNative),
             error: '', errorCode: '', errorHint: '',
         });
-        await chrome.alarms.create(alarmName(site), { when: dueAt });
+        await extensionApi.alarms.create(alarmName(site), { when: dueAt });
         return true;
     });
 }
@@ -230,12 +248,14 @@ async function exportSiteCookies(entry, previous) {
     let result;
     let failure;
     try {
-        const cookies = await chrome.cookies.getAll({ domain: entry.queryDomain });
+        const query = { domain: entry.queryDomain };
+        if (firefoxCookieStore) query.storeId = firefoxCookieStore;
+        const cookies = await extensionApi.cookies.getAll(query);
         const text = serializeSiteCookies(entry.site, cookies);
         const contentHash = await sha256(text);
         let response = null;
         if (previous.forceNative || previous.contentHash !== contentHash) {
-            response = await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
+            response = await extensionApi.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
                 version: 1, operation: 'sync', site: entry.site, cookiesText: text,
             });
             if (response?.ok !== true) {
@@ -286,7 +306,7 @@ async function handleAlarm(alarm) {
         await withSiteState(entry.site, async () => {
             const current = await readState(entry.site);
             if (current.dueAt > 0 && ['pending', 'error'].includes(current.status)) {
-                await chrome.alarms.create(alarmName(entry.site), {
+                await extensionApi.alarms.create(alarmName(entry.site), {
                     when: Math.max(Date.now(), current.dueAt),
                 });
             }
@@ -296,7 +316,7 @@ async function handleAlarm(alarm) {
 
 async function checkNativeHealth() {
     try {
-        const response = await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
+        const response = await extensionApi.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
             version: 1,
             operation: 'status',
         });
@@ -311,7 +331,7 @@ async function checkNativeHealth() {
             errorCode: '',
             errorHint: '',
         };
-        await chrome.storage.local.set({ nativeHostStatus: status });
+        await extensionApi.storage.local.set({ nativeHostStatus: status });
         return status;
     } catch (error) {
         const details = classifySyncError(error);
@@ -323,7 +343,7 @@ async function checkNativeHealth() {
             errorCode: details.code,
             errorHint: details.hint,
         };
-        await chrome.storage.local.set({ nativeHostStatus: status });
+        await extensionApi.storage.local.set({ nativeHostStatus: status });
         return status;
     }
 }
@@ -340,9 +360,9 @@ async function initialize() {
                     dueAt, reason: state.status ? 'recover-interrupted' : 'initial',
                     forceNative: true,
                 });
-                await chrome.alarms.create(alarmName(entry.site), { when: dueAt });
+                await extensionApi.alarms.create(alarmName(entry.site), { when: dueAt });
             } else if (state.dueAt && ['pending', 'error'].includes(state.status)) {
-                await chrome.alarms.create(alarmName(entry.site), {
+                await extensionApi.alarms.create(alarmName(entry.site), {
                     when: Math.max(Date.now() + 100, state.dueAt),
                 });
             }
@@ -351,25 +371,25 @@ async function initialize() {
     await refreshActionBadge();
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+extensionApi.runtime.onInstalled.addListener(() => {
     runBackground(scheduleAllExports(250, 'installed', true));
     runBackground(checkNativeHealth());
 });
-chrome.runtime.onStartup.addListener(() => {
+extensionApi.runtime.onStartup.addListener(() => {
     runBackground(scheduleAllExports(250, 'startup', true));
     runBackground(checkNativeHealth());
 });
-chrome.cookies.onChanged.addListener(changeInfo => {
+extensionApi.cookies.onChanged.addListener(changeInfo => {
     for (const entry of SITES) {
         if (shouldSyncForCookieChange(entry.site, changeInfo?.cookie)) {
             runBackground(scheduleExport(entry.site));
         }
     }
 });
-chrome.alarms.onAlarm.addListener(alarm => {
+extensionApi.alarms.onAlarm.addListener(alarm => {
     runBackground(handleAlarm(alarm));
 });
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+extensionApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === 'sync-now' && siteEntry(message.site)) {
         scheduleExport(message.site, 0, 'manual', true)
             .then(() => sendResponse({ ok: true, queued: true }))

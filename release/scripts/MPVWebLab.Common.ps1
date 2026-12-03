@@ -8,6 +8,11 @@ $script:SupportedVideoExtensions = @(
     '.mov', '.mp4', '.mpeg', '.mpg', '.mts', '.ogm', '.ogv', '.rm',
     '.rmvb', '.ts', '.vob', '.webm', '.wmv'
 )
+$script:RuntimeTextExtensions = @(
+    '.bat', '.cmd', '.conf', '.config', '.ini', '.json', '.lua', '.md',
+    '.ps1', '.txt', '.xml'
+)
+$script:RuntimeMarkerPattern = '__MPV_WEBLAB_(ROOT|DESKTOP|USERPROFILE|TIMESHIFT)(_ESCAPED|_FORWARD)?__'
 
 function Resolve-MPVWebLabPath {
     param(
@@ -20,6 +25,19 @@ function Resolve-MPVWebLabPath {
         return [System.IO.Path]::GetFullPath($Path)
     }
     return [System.IO.Path]::GetFullPath((Join-Path $BasePath $Path))
+}
+
+function Assert-MPVWebLabSeparateDirectories {
+    param([string] $PackageRoot, [string] $InstallRoot)
+    $packageFull = (Resolve-MPVWebLabPath -Path $PackageRoot).TrimEnd('\', '/')
+    $installFull = (Resolve-MPVWebLabPath -Path $InstallRoot).TrimEnd('\', '/')
+    $comparison = [System.StringComparison]::OrdinalIgnoreCase
+    if ($packageFull.Equals($installFull, $comparison) -or
+        $packageFull.StartsWith($installFull + '\', $comparison) -or
+        $installFull.StartsWith($packageFull + '\', $comparison) -or
+        $installFull -eq [IO.Path]::GetPathRoot($installFull).TrimEnd('\', '/')) {
+        throw 'InstallRoot and package must be separate directories; a drive root cannot be an installation.'
+    }
 }
 
 function Get-MPVWebLabRelativePath {
@@ -52,6 +70,27 @@ function Assert-MPVWebLabSafeChildPath {
         throw "Refusing to operate outside the expected directory: $childFull"
     }
     return $childFull
+}
+
+function Resolve-MPVWebLabPayloadFile {
+    param([string] $InstallRoot, [string] $RelativePath)
+
+    $parts = $RelativePath -split '[\\/]'
+    if ([IO.Path]::IsPathRooted($RelativePath) -or
+        $RelativePath -match '[:\x00-\x1F]' -or
+        $parts -contains '' -or $parts -contains '.' -or $parts -contains '..') {
+        throw "Invalid payload path: $RelativePath"
+    }
+    $fullPath = Assert-MPVWebLabSafeChildPath -Parent $InstallRoot -Child (Join-Path $InstallRoot $RelativePath)
+    $cursor = $InstallRoot
+    foreach ($part in $parts) {
+        $cursor = Join-Path $cursor $part
+        $item = Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to follow a link in the installed payload: $cursor"
+        }
+    }
+    return $fullPath
 }
 
 function Remove-MPVWebLabSafeDirectory {
@@ -142,6 +181,20 @@ function Write-MPVWebLabJson {
     Write-MPVWebLabUtf8Text -Path $Path -Content ($json + [Environment]::NewLine)
 }
 
+function Get-MPVWebLabFileHash([string] $Path) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        try {
+            return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha256.Dispose()
+    }
+}
+
 function Get-MPVWebLabDefaultInstallRoot {
     if (Test-Path -LiteralPath 'D:\' -PathType Container) {
         return 'D:\Apps\MPV-WebLab'
@@ -195,12 +248,60 @@ function Get-MPVWebLabExtensionId {
     return $builder.ToString()
 }
 
+function Get-MPVWebLabFirefoxExtensionId {
+    param([string] $InstallRoot)
+
+    # Older installations have one combined manifest.
+    foreach ($directory in @('weblab-cookie-extension-firefox', 'weblab-cookie-extension')) {
+        $path = Join-Path $InstallRoot "$directory\manifest.json"
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $manifest = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+            $settings = $manifest.PSObject.Properties['browser_specific_settings']
+            if ($settings) {
+                return [string] $settings.Value.gecko.id
+            }
+        }
+    }
+}
+
+function Get-MPVWebLabNativeHostTargets {
+    param([string] $InstallRoot)
+
+    $directory = Join-Path $InstallRoot 'youtube-cookie-native-host'
+    $chromiumManifest = Join-Path $directory 'native-host-manifest.json'
+    @(
+        @{ Name = 'Chrome'; Root = 'Registry::HKEY_CURRENT_USER\Software\Google\Chrome\NativeMessagingHosts'; Manifest = $chromiumManifest },
+        @{ Name = 'Edge'; Root = 'Registry::HKEY_CURRENT_USER\Software\Microsoft\Edge\NativeMessagingHosts'; Manifest = $chromiumManifest },
+        @{ Name = 'Firefox'; Root = 'Registry::HKEY_CURRENT_USER\Software\Mozilla\NativeMessagingHosts'; Manifest = Join-Path $directory 'native-host-manifest-firefox.json' }
+    )
+}
+
+function Register-MPVWebLabNativeHosts {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)] [string] $InstallRoot)
+
+    foreach ($target in Get-MPVWebLabNativeHostTargets -InstallRoot $InstallRoot) {
+        if ($target.Name -eq 'Firefox' -and -not (Test-Path -LiteralPath $target.Manifest -PathType Leaf)) {
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $target.Manifest -PathType Leaf)) {
+            throw "Cannot register a missing file: $($target.Manifest)"
+        }
+        $key = Join-Path $target.Root $script:NativeHostName
+        if ($PSCmdlet.ShouldProcess($key, 'register native messaging host')) {
+            New-Item -Path $key -Force | Out-Null
+            Set-Item -Path $key -Value $target.Manifest
+        }
+    }
+}
+
 function Expand-MPVWebLabRuntimeMarkers {
     param(
         [Parameter(Mandatory)]
         [string] $InstallRoot,
         [Parameter(Mandatory)]
-        [string] $TimeshiftCacheRoot
+        [string] $TimeshiftCacheRoot,
+        [string[]] $RuntimeMarkerFiles = @()
     )
 
     $desktop = Get-MPVWebLabDesktopPath
@@ -219,21 +320,47 @@ function Expand-MPVWebLabRuntimeMarkers {
         '__MPV_WEBLAB_TIMESHIFT_FORWARD__' = $TimeshiftCacheRoot.Replace('\', '/')
         '__MPV_WEBLAB_TIMESHIFT__' = $TimeshiftCacheRoot
     }
-    $textExtensions = @(
-        '.bat', '.cmd', '.conf', '.config', '.ini', '.json', '.lua', '.md',
-        '.ps1', '.txt', '.xml'
-    )
-    foreach ($file in Get-ChildItem -LiteralPath $InstallRoot -Recurse -File) {
-        if ($textExtensions -notcontains $file.Extension.ToLowerInvariant()) {
-            continue
-        }
-        $content = [System.IO.File]::ReadAllText($file.FullName)
+    $localizedHashes = @{}
+    foreach ($relative in $RuntimeMarkerFiles) {
+        $path = Resolve-MPVWebLabPayloadFile -InstallRoot $InstallRoot -RelativePath $relative
+        $content = [System.IO.File]::ReadAllText($path)
         $updated = $content
         foreach ($entry in $replacementMap.GetEnumerator()) {
             $updated = $updated.Replace([string] $entry.Key, [string] $entry.Value)
         }
         if ($updated -ne $content) {
-            Write-MPVWebLabUtf8Text -Path $file.FullName -Content $updated
+            Write-MPVWebLabUtf8Text -Path $path -Content $updated
+        }
+        $localizedHashes[$relative] = Get-MPVWebLabFileHash -Path $path
+    }
+    return $localizedHashes
+}
+
+function Resolve-MPVWebLabTimeshiftCacheRoot {
+    param([string] $InstallRoot, [string] $TimeshiftCacheRoot)
+
+    if (-not [string]::IsNullOrWhiteSpace($TimeshiftCacheRoot)) {
+        return Resolve-MPVWebLabPath -Path $TimeshiftCacheRoot
+    }
+    if (Test-Path -LiteralPath 'E:\' -PathType Container) {
+        return 'E:\.mpv-bilibili-timeshift'
+    }
+    return (Join-Path $InstallRoot 'cache\bilibili-timeshift')
+}
+
+function Install-MPVWebLabPayload {
+    param([string] $PayloadRoot, [string] $InstallRoot, [string] $TimeshiftCacheRoot, $Manifest)
+
+    Invoke-MPVWebLabRobocopy -Source $PayloadRoot -Destination $InstallRoot
+    $localizedHashes = Expand-MPVWebLabRuntimeMarkers -InstallRoot $InstallRoot `
+        -TimeshiftCacheRoot $TimeshiftCacheRoot -RuntimeMarkerFiles $Manifest.runtimeMarkerFiles
+    foreach ($entry in $Manifest.files) {
+        $path = [string] $entry.path
+        if ($path -notlike 'payload/*') { continue }
+        $relative = $path.Substring('payload/'.Length)
+        [ordered]@{
+            path = $relative
+            sha256 = if ($localizedHashes.ContainsKey($relative)) { $localizedHashes[$relative] } else { $entry.sha256 }
         }
     }
 }
@@ -246,20 +373,12 @@ function Set-MPVWebLabRuntimeConfiguration {
         [string] $Version,
         [AllowEmptyString()]
         [string] $ProxyUrl = '__PRESERVE__',
-        [string] $TimeshiftCacheRoot = ''
+        [string] $TimeshiftCacheRoot,
+        [string[]] $RuntimeMarkerFiles = @(),
+        [object[]] $ManagedFiles = @()
     )
 
     $InstallRoot = Resolve-MPVWebLabPath -Path $InstallRoot
-    if ([string]::IsNullOrWhiteSpace($TimeshiftCacheRoot)) {
-        $TimeshiftCacheRoot = if (Test-Path -LiteralPath 'E:\' -PathType Container) {
-            'E:\.mpv-bilibili-timeshift'
-        } else {
-            Join-Path $InstallRoot 'cache\bilibili-timeshift'
-        }
-    } else {
-        $TimeshiftCacheRoot = Resolve-MPVWebLabPath -Path $TimeshiftCacheRoot
-    }
-
     @(
         'credentials',
         'cache\yt-dlp',
@@ -273,8 +392,6 @@ function Set-MPVWebLabRuntimeConfiguration {
         $directory = if ([System.IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $InstallRoot $_ }
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
-
-    Expand-MPVWebLabRuntimeMarkers -InstallRoot $InstallRoot -TimeshiftCacheRoot $TimeshiftCacheRoot
 
     $handlerPath = Join-Path $InstallRoot 'url-scheme-handler-lab\config.json'
     $existingHandler = $null
@@ -316,6 +433,17 @@ function Set-MPVWebLabRuntimeConfiguration {
         allowed_origins = @("chrome-extension://$extensionId/")
     })
 
+    $firefoxId = Get-MPVWebLabFirefoxExtensionId -InstallRoot $InstallRoot
+    if ($firefoxId) {
+        Write-MPVWebLabJson -Path (Join-Path $nativeHostDirectory 'native-host-manifest-firefox.json') -Value ([ordered]@{
+            name = $script:NativeHostName
+            description = 'Writes isolated YouTube and Bilibili cookie files for MPV WebLab.'
+            path = Join-Path $nativeHostDirectory 'mpv-weblab-youtube-cookie-host.exe'
+            type = 'stdio'
+            allowed_extensions = @($firefoxId)
+        })
+    }
+
     Write-MPVWebLabJson -Path (Join-Path $InstallRoot 'yt-dlp-weblab-wrapper\config.json') -Value ([ordered]@{
         ytDlpPath = Join-Path $InstallRoot 'yt-dlp.exe'
         youtubeCookiePath = Join-Path $InstallRoot 'credentials\youtube-cookies.txt'
@@ -338,6 +466,8 @@ function Set-MPVWebLabRuntimeConfiguration {
         installedAt = [DateTimeOffset]::Now.ToString('o')
         extensionId = $extensionId
         timeshiftCacheRoot = $TimeshiftCacheRoot
+        runtimeMarkerFiles = @($RuntimeMarkerFiles)
+        managedFiles = @($ManagedFiles)
         proxy = $generalProxy
     })
 }
@@ -375,17 +505,7 @@ function Register-MPVWebLab {
         }
     }
 
-    $nativeRegistryRoots = @(
-        'Registry::HKEY_CURRENT_USER\Software\Google\Chrome\NativeMessagingHosts',
-        'Registry::HKEY_CURRENT_USER\Software\Microsoft\Edge\NativeMessagingHosts'
-    )
-    foreach ($root in $nativeRegistryRoots) {
-        $key = Join-Path $root $script:NativeHostName
-        if ($PSCmdlet.ShouldProcess($key, 'register native messaging host')) {
-            New-Item -Path $key -Force | Out-Null
-            Set-Item -Path $key -Value $nativeManifest
-        }
-    }
+    Register-MPVWebLabNativeHosts -InstallRoot $InstallRoot
 
     $applicationKey = 'Registry::HKEY_CURRENT_USER\Software\Classes\Applications\mpvnet.exe'
     $progIdKey = "Registry::HKEY_CURRENT_USER\Software\Classes\$($script:VideoProgId)"
@@ -433,14 +553,11 @@ function Unregister-MPVWebLab {
         }
     }
 
-    foreach ($root in @(
-        'Registry::HKEY_CURRENT_USER\Software\Google\Chrome\NativeMessagingHosts',
-        'Registry::HKEY_CURRENT_USER\Software\Microsoft\Edge\NativeMessagingHosts'
-    )) {
-        $key = Join-Path $root $script:NativeHostName
+    foreach ($target in Get-MPVWebLabNativeHostTargets -InstallRoot $InstallRoot) {
+        $key = Join-Path $target.Root $script:NativeHostName
         if (Test-Path -LiteralPath $key) {
             $current = (Get-Item -LiteralPath $key).GetValue('')
-            if ([string] $current -like "*$InstallRoot*") {
+            if ([string] $current -eq $target.Manifest) {
                 if ($PSCmdlet.ShouldProcess($key, 'unregister native messaging host')) {
                     Remove-Item -LiteralPath $key -Recurse -Force
                 }
@@ -497,9 +614,11 @@ function Test-MPVWebLabInstall {
 
     foreach ($relative in @(
         'mpvnet.exe',
+        'libmpv-2.dll',
         'yt-dlp.exe',
         'ffmpeg\ffmpeg.exe',
         'portable_config\mpv.conf',
+        'portable_config\script-modules\weblab-popover.lua',
         'url-scheme-handler-lab\url-scheme-handler-lab.exe',
         'youtube-cookie-native-host\mpv-weblab-youtube-cookie-host.exe',
         'yt-dlp-weblab-wrapper\yt-dlp-weblab-wrapper.exe',
@@ -511,36 +630,43 @@ function Test-MPVWebLabInstall {
         Add-Result "file:$relative" (Test-Path -LiteralPath $path -PathType Leaf) $path
     }
 
-    $markerFiles = @()
-    $runtimeMarkers = @(
-        '__MPV_WEBLAB_ROOT_ESCAPED__', '__MPV_WEBLAB_ROOT_FORWARD__', '__MPV_WEBLAB_ROOT__',
-        '__MPV_WEBLAB_DESKTOP_ESCAPED__', '__MPV_WEBLAB_DESKTOP_FORWARD__', '__MPV_WEBLAB_DESKTOP__',
-        '__MPV_WEBLAB_USERPROFILE_ESCAPED__', '__MPV_WEBLAB_USERPROFILE_FORWARD__', '__MPV_WEBLAB_USERPROFILE__',
-        '__MPV_WEBLAB_TIMESHIFT_ESCAPED__', '__MPV_WEBLAB_TIMESHIFT_FORWARD__', '__MPV_WEBLAB_TIMESHIFT__'
-    )
-    $textExtensions = @('.bat', '.cmd', '.conf', '.config', '.ini', '.json', '.lua', '.ps1', '.txt', '.xml')
-    foreach ($file in Get-ChildItem -LiteralPath $InstallRoot -Recurse -File -ErrorAction SilentlyContinue) {
-        $maintenancePrefix = (Join-Path $InstallRoot 'maintenance').TrimEnd('\') + '\'
-        if ($file.FullName.StartsWith($maintenancePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            continue
-        }
-        if ($textExtensions -contains $file.Extension.ToLowerInvariant()) {
-            $text = [System.IO.File]::ReadAllText($file.FullName)
-            if (@($runtimeMarkers | Where-Object { $text.Contains($_) }).Count -gt 0) {
-                $markerFiles += $file.FullName
-            }
+    $statePath = Join-Path $InstallRoot 'install-state.json'
+    if (Test-Path -LiteralPath $statePath -PathType Leaf) {
+        $state = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
+        if ($state.PSObject.Properties['runtimeMarkerFiles']) {
+            $unresolved = @(foreach ($relative in $state.runtimeMarkerFiles) {
+                $path = Resolve-MPVWebLabPayloadFile -InstallRoot $InstallRoot -RelativePath $relative
+                if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+                    [IO.File]::ReadAllText($path) -cmatch $script:RuntimeMarkerPattern) {
+                    $relative
+                }
+            })
+            Add-Result 'runtime-markers-expanded' ($unresolved.Count -eq 0) ($unresolved -join '; ')
         }
     }
-    Add-Result 'runtime-markers-expanded' ($markerFiles.Count -eq 0) ($markerFiles -join '; ')
 
     $extensionManifestPath = Join-Path $InstallRoot 'weblab-cookie-extension\manifest.json'
     $nativeManifestPath = Join-Path $InstallRoot 'youtube-cookie-native-host\native-host-manifest.json'
+    $firefoxId = Get-MPVWebLabFirefoxExtensionId -InstallRoot $InstallRoot
     if ((Test-Path -LiteralPath $extensionManifestPath) -and (Test-Path -LiteralPath $nativeManifestPath)) {
         $extensionId = Get-MPVWebLabExtensionId -ManifestPath $extensionManifestPath
         $nativeManifest = [System.IO.File]::ReadAllText($nativeManifestPath) | ConvertFrom-Json
         $expectedOrigin = "chrome-extension://$extensionId/"
         Add-Result 'extension-native-host-id' ($nativeManifest.allowed_origins -contains $expectedOrigin) $expectedOrigin
         Add-Result 'native-host-executable-path' ([string] $nativeManifest.path -eq (Join-Path $InstallRoot 'youtube-cookie-native-host\mpv-weblab-youtube-cookie-host.exe')) ([string] $nativeManifest.path)
+    }
+
+    if ($firefoxId) {
+        $firefoxPath = Join-Path $InstallRoot 'youtube-cookie-native-host\native-host-manifest-firefox.json'
+        $firefoxExists = Test-Path -LiteralPath $firefoxPath -PathType Leaf
+        Add-Result 'file:firefox-native-host-manifest' $firefoxExists $firefoxPath
+        if ($firefoxExists) {
+            $firefoxManifest = [IO.File]::ReadAllText($firefoxPath) | ConvertFrom-Json
+            Add-Result 'firefox-native-host-id' (@($firefoxManifest.allowed_extensions).Count -eq 1 -and
+                $firefoxManifest.allowed_extensions[0] -ceq $firefoxId) $firefoxId
+            $expectedPath = Join-Path $InstallRoot 'youtube-cookie-native-host\mpv-weblab-youtube-cookie-host.exe'
+            Add-Result 'firefox-native-host-executable-path' ([string] $firefoxManifest.path -eq $expectedPath) ([string] $firefoxManifest.path)
+        }
     }
 
     $nodeAvailable = [bool] (Get-Command node.exe -ErrorAction SilentlyContinue)
@@ -553,14 +679,11 @@ function Test-MPVWebLabInstall {
             $value = if (Test-Path -LiteralPath $key) { [string] (Get-Item -LiteralPath $key).GetValue('') } else { '' }
             Add-Result "registry:$scheme" ($value -like "*$handler*") $value
         }
-        foreach ($browser in @(
-            @{ Name = 'Chrome'; Root = 'Registry::HKEY_CURRENT_USER\Software\Google\Chrome\NativeMessagingHosts' },
-            @{ Name = 'Edge'; Root = 'Registry::HKEY_CURRENT_USER\Software\Microsoft\Edge\NativeMessagingHosts' }
-        )) {
-            $key = Join-Path $browser.Root $script:NativeHostName
+        foreach ($target in Get-MPVWebLabNativeHostTargets -InstallRoot $InstallRoot) {
+            if ($target.Name -eq 'Firefox' -and -not $firefoxId) { continue }
+            $key = Join-Path $target.Root $script:NativeHostName
             $value = if (Test-Path -LiteralPath $key) { [string] (Get-Item -LiteralPath $key).GetValue('') } else { '' }
-            $expected = Join-Path $InstallRoot 'youtube-cookie-native-host\native-host-manifest.json'
-            Add-Result "registry:native-host:$($browser.Name)" ($value -eq $expected) $value
+            Add-Result "registry:native-host:$($target.Name)" ($value -eq $target.Manifest) $value
         }
     }
 

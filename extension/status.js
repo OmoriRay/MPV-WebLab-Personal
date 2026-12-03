@@ -1,4 +1,5 @@
-const EXPECTED_EXTENSION_VERSION = '0.5.3';
+const extensionApi = globalThis.browser ?? globalThis.chrome;
+const EXPECTED_EXTENSION_VERSION = '0.5.6';
 const labels = {
     ok: '已同步',
     error: '同步失败',
@@ -22,7 +23,7 @@ function formatError(state) {
 }
 
 function renderVersion() {
-    const installed = chrome.runtime.getManifest().version;
+    const installed = extensionApi.runtime.getManifest().version;
     document.querySelector('.version').textContent = `v${installed}`;
     document.querySelector('[data-version-notice]').classList.toggle(
         'visible', installed !== EXPECTED_EXTENSION_VERSION);
@@ -73,7 +74,7 @@ async function render() {
         'syncStatus:bilibili',
         'nativeHostStatus',
     ];
-    const values = await chrome.storage.local.get(keys);
+    const values = await extensionApi.storage.local.get(keys);
     renderSite('youtube', values['syncStatus:youtube'] || {});
     renderSite('bilibili', values['syncStatus:bilibili'] || {});
     renderHost(values.nativeHostStatus || {});
@@ -81,7 +82,7 @@ async function render() {
 }
 
 async function sendMessage(message) {
-    const response = await chrome.runtime.sendMessage(message);
+    const response = await extensionApi.runtime.sendMessage(message);
     if (response?.ok !== true) {
         throw new Error(response?.status?.errorHint || response?.status?.error || '操作失败，请重试。');
     }
@@ -134,11 +135,11 @@ document.querySelector('[data-health]').addEventListener('click', async event =>
 });
 
 document.querySelector('[data-reload]').addEventListener('click', () => {
-    chrome.runtime.reload();
+    extensionApi.runtime.reload();
     window.close();
 });
 
-chrome.storage.onChanged.addListener((changes, areaName) => {
+extensionApi.storage.onChanged.addListener((changes, areaName) => {
     if (areaName === 'local' && Object.keys(changes).some(key =>
         key.startsWith('syncStatus:') || key === 'nativeHostStatus')) {
         void render().catch(error => {

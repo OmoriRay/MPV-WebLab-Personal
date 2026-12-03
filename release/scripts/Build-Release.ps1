@@ -1,7 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$')]
-    [string] $Version = '1.0.2',
+    [string] $Version = '',
     [string] $SourceRoot = 'D:\Apps\MPV-WebLab',
     [string] $OutputRoot = '',
     [switch] $SkipArchive,
@@ -15,6 +14,25 @@ $commonPath = Join-Path $PSScriptRoot 'MPVWebLab.Common.ps1'
 . $commonPath
 
 $repositoryRoot = Resolve-MPVWebLabPath -Path '..\..' -BasePath $PSScriptRoot
+if ($Version -eq '') {
+    $Version = [IO.File]::ReadAllText((Join-Path $repositoryRoot 'VERSION')).Trim()
+}
+if ($Version -notmatch '^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$') {
+    throw "Invalid WebLab package version: $Version"
+}
+
+$userscriptSource = Join-Path $repositoryRoot 'weblab-launcher.user.js'
+if (-not (Test-Path -LiteralPath $userscriptSource -PathType Leaf)) {
+    $userscriptSource = Join-Path $repositoryRoot 'userscript\external-player-weblab-safe.user.js'
+}
+$userscriptText = [IO.File]::ReadAllText($userscriptSource)
+$userscriptVersions = [regex]::Matches($userscriptText, '(?m)^//[ \t]+@version\b[^\r\n]*')
+if ($userscriptVersions.Count -ne 1 -or
+    $userscriptVersions[0].Value -notmatch '^//[ \t]+@version[ \t]+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)[ \t]*$') {
+    throw "Expected one valid version in the WebLab userscript: $userscriptSource"
+}
+$userscriptVersion = $Matches[1]
+
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Resolve-MPVWebLabPath -Path '..\..\..\release-output' -BasePath $PSScriptRoot
 } else {
@@ -44,7 +62,6 @@ $runtimeDirectories = @(
     'portable_config',
     'url-scheme-handler-lab',
     'vapoursynth64',
-    'weblab-cookie-extension',
     'youtube-cookie-native-host',
     'yt-dlp-weblab-wrapper'
 )
@@ -53,7 +70,7 @@ $excludedDirectoryNames = @(
 )
 $excludedFileNames = @(
     '*.bak', '*.log', '*.pdb', '*.tmp', '*.lock', '*-cookies.txt', 'bilibili-cookies.txt',
-    'youtube-cookies.txt', 'argv-recorder.exe'
+    'youtube-cookies.txt', 'argv-recorder.exe', 'native-host-manifest-firefox.json'
 )
 foreach ($directory in $runtimeDirectories) {
     $source = Join-Path $SourceRoot $directory
@@ -67,9 +84,32 @@ foreach ($directory in $runtimeDirectories) {
         -ExcludeFiles $excludedFileNames
 }
 
+$playerConfig = Join-Path $repositoryRoot 'mpv\weblab'
+if (Test-Path -LiteralPath $playerConfig -PathType Container) {
+    $payloadConfig = Join-Path $payloadRoot 'portable_config'
+    Copy-Item -LiteralPath (Join-Path $playerConfig 'input.conf') -Destination $payloadConfig -Force
+    $presetDirectory = New-Item -ItemType Directory -Path (Join-Path $payloadConfig 'vs') -Force
+    Copy-Item -Path (Join-Path $playerConfig 'vs\*.vpy') -Destination $presetDirectory.FullName -Force
+}
+
+$extensionSource = Join-Path $repositoryRoot 'tools\weblab-youtube-cookie-extension'
+$extensionRoot = Join-Path $payloadRoot 'weblab-cookie-extension'
+$firefoxRoot = Join-Path $payloadRoot 'weblab-cookie-extension-firefox'
+foreach ($destination in @($extensionRoot, $firefoxRoot)) {
+    Invoke-MPVWebLabRobocopy -Source $extensionSource -Destination $destination `
+        -ExcludeDirectories $excludedDirectoryNames -ExcludeFiles $excludedFileNames
+}
+$firefoxManifestPath = Join-Path $firefoxRoot 'manifest.json'
+$firefoxManifest = [IO.File]::ReadAllText($firefoxManifestPath) | ConvertFrom-Json
+$firefoxOverrides = [IO.File]::ReadAllText((Join-Path $repositoryRoot 'tools\weblab-cookie-firefox.json')) | ConvertFrom-Json
+$firefoxManifest.PSObject.Properties.Remove('key')
+$firefoxManifest.background = $firefoxOverrides.background
+$firefoxManifest | Add-Member -NotePropertyName browser_specific_settings -NotePropertyValue $firefoxOverrides.browser_specific_settings
+Write-MPVWebLabJson -Path $firefoxManifestPath -Value $firefoxManifest
+
 $allowedRootExtensions = @(
     '.ax', '.cat', '.com', '.config', '.dll', '.exe', '.in', '.ini', '.manifest',
-    '.md', '.py', '.pyd', '.pth', '.txt', '.vs', '.zip'
+    '.md', '.py', '.pyd', '.pth', '._pth', '.txt', '.vs', '.zip'
 )
 $allowedRootNames = @('COPYING', 'LICENSE', 'LICENSE.txt')
 $excludedRootNames = @(
@@ -93,15 +133,8 @@ if (-not (Test-Path -LiteralPath $iconSource -PathType Leaf)) {
 }
 Copy-Item -LiteralPath $iconSource -Destination (Join-Path $payloadRoot 'weblab.ico') -Force
 
-$userscriptSource = Join-Path $repositoryRoot 'dist\external-player-weblab-safe-1.5.3.user.js'
-if (-not (Test-Path -LiteralPath $userscriptSource -PathType Leaf)) {
-    $userscriptSource = Join-Path $SourceRoot 'external-player-weblab-safe.user.js'
-}
 Copy-Item -LiteralPath $userscriptSource -Destination (Join-Path $payloadRoot 'external-player-weblab-safe.user.js') -Force
-$userscriptText = [System.IO.File]::ReadAllText($userscriptSource)
-$userscriptVersionMatch = [regex]::Match($userscriptText, '(?m)^//\s*@version\s+([^\s]+)')
-$userscriptVersion = if ($userscriptVersionMatch.Success) { $userscriptVersionMatch.Groups[1].Value } else { 'unknown' }
-$extensionManifestValue = [System.IO.File]::ReadAllText((Join-Path $payloadRoot 'weblab-cookie-extension\manifest.json')) | ConvertFrom-Json
+$extensionManifestValue = [IO.File]::ReadAllText((Join-Path $extensionRoot 'manifest.json')) | ConvertFrom-Json
 $extensionVersion = [string] $extensionManifestValue.version
 
 $settingsPath = Join-Path $payloadRoot 'portable_config\settings.xml'
@@ -132,12 +165,8 @@ $tokenMap = [ordered]@{
     $timeshift.Replace('\', '/') = '__MPV_WEBLAB_TIMESHIFT_FORWARD__'
     $timeshift = '__MPV_WEBLAB_TIMESHIFT__'
 }
-$textExtensions = @(
-    '.bat', '.cmd', '.conf', '.config', '.ini', '.json', '.lua', '.md',
-    '.ps1', '.txt', '.xml'
-)
-foreach ($file in Get-ChildItem -LiteralPath $payloadRoot -Recurse -File) {
-    if ($textExtensions -notcontains $file.Extension.ToLowerInvariant()) {
+$runtimeMarkerFiles = @(foreach ($file in Get-ChildItem -LiteralPath $payloadRoot -Recurse -File -Force) {
+    if ($script:RuntimeTextExtensions -notcontains $file.Extension) {
         continue
     }
     $content = [System.IO.File]::ReadAllText($file.FullName)
@@ -148,7 +177,10 @@ foreach ($file in Get-ChildItem -LiteralPath $payloadRoot -Recurse -File) {
     if ($updated -ne $content) {
         Write-MPVWebLabUtf8Text -Path $file.FullName -Content $updated
     }
-}
+    if ($updated -cmatch $script:RuntimeMarkerPattern) {
+        (Get-MPVWebLabRelativePath -BasePath $payloadRoot -TargetPath $file.FullName).Replace('\', '/')
+    }
+})
 
 foreach ($directory in @('scripts', 'docs', 'LICENSES', 'package-root')) {
     $source = Join-Path (Split-Path -Parent $PSScriptRoot) $directory
@@ -173,6 +205,7 @@ $componentFiles = [ordered]@{
     ffmpeg = 'payload\ffmpeg\ffmpeg.exe'
     userscript = 'payload\external-player-weblab-safe.user.js'
     extension = 'payload\weblab-cookie-extension\manifest.json'
+    extensionFirefox = 'payload\weblab-cookie-extension-firefox\manifest.json'
 }
 $components = [ordered]@{}
 foreach ($entry in $componentFiles.GetEnumerator()) {
@@ -182,22 +215,24 @@ foreach ($entry in $componentFiles.GetEnumerator()) {
         path = $entry.Value.Replace('\', '/')
         fileVersion = [string] $item.VersionInfo.FileVersion
         productVersion = [string] $item.VersionInfo.ProductVersion
-        sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        sha256 = Get-MPVWebLabFileHash -Path $path
     }
 }
 $components.userscript.declaredVersion = $userscriptVersion
 $components.extension.declaredVersion = $extensionVersion
+$components.extensionFirefox.declaredVersion = $extensionVersion
+$components.extensionFirefox.firefoxId = $firefoxManifest.browser_specific_settings.gecko.id
 
 $manifestPath = Join-Path $packageRoot 'release-manifest.json'
 $manifestFiles = @(
-    Get-ChildItem -LiteralPath $packageRoot -Recurse -File |
+    Get-ChildItem -LiteralPath $packageRoot -Recurse -File -Force |
         Where-Object { $_.FullName -ne $manifestPath } |
         Sort-Object FullName |
         ForEach-Object {
             [ordered]@{
                 path = (Get-MPVWebLabRelativePath -BasePath $packageRoot -TargetPath $_.FullName).Replace('\', '/')
                 size = $_.Length
-                sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                sha256 = Get-MPVWebLabFileHash -Path $_.FullName
             }
         }
 )
@@ -209,6 +244,7 @@ Write-MPVWebLabJson -Path $manifestPath -Value ([ordered]@{
     createdAt = [DateTimeOffset]::UtcNow.ToString('o')
     sourceRootIncluded = $false
     components = $components
+    runtimeMarkerFiles = @($runtimeMarkerFiles | Sort-Object)
     files = $manifestFiles
 }) -Depth 12
 
@@ -251,24 +287,30 @@ if (-not $SkipArchive) {
     }
     $assetPaths.Add($archivePath)
 
-    $extensionArchive = Join-Path $OutputRoot "weblab-cookie-extension-$extensionVersion.zip"
-    if (Test-Path -LiteralPath $extensionArchive) {
-        Remove-Item -LiteralPath $extensionArchive -Force
+    $extensionArchives = [ordered]@{
+        "weblab-cookie-extension-$extensionVersion.zip" = $extensionRoot
+        "weblab-cookie-extension-$extensionVersion-firefox-unsigned.xpi" = $firefoxRoot
     }
-    Push-Location (Join-Path $payloadRoot 'weblab-cookie-extension')
-    try {
-        & $sevenZip a -tzip -mx=9 $extensionArchive '*'
-        if ($LASTEXITCODE -ne 0) {
-            throw "Extension ZIP creation failed with exit code $LASTEXITCODE."
+    foreach ($entry in $extensionArchives.GetEnumerator()) {
+        $extensionArchive = Join-Path $OutputRoot $entry.Key
+        if (Test-Path -LiteralPath $extensionArchive -PathType Leaf) {
+            Remove-Item -LiteralPath $extensionArchive -Force
         }
-    } finally {
-        Pop-Location
+        Push-Location $entry.Value
+        try {
+            & $sevenZip a -tzip -mx=9 $extensionArchive '*'
+            if ($LASTEXITCODE -ne 0) {
+                throw "Extension archive creation failed with exit code ${LASTEXITCODE}: $extensionArchive"
+            }
+        } finally {
+            Pop-Location
+        }
+        $assetPaths.Add($extensionArchive)
     }
-    $assetPaths.Add($extensionArchive)
 }
 
 $checksumLines = foreach ($asset in $assetPaths | Sort-Object) {
-    $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = Get-MPVWebLabFileHash -Path $asset
     "$hash  $([System.IO.Path]::GetFileName($asset))"
 }
 $checksumPath = Join-Path $OutputRoot 'SHA256SUMS.txt'
