@@ -2,7 +2,7 @@
 // @name                    External Player · WebLab Safe
 // @name:zh-CN              外部播放器 · WebLab 安全版
 // @namespace               external-player/weblab-safe-local
-// @version                 1.5.7
+// @version                 1.5.8
 // @description             Launch supported video pages in MPV WebLab with an isolated W button.
 // @icon                    data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAABgFBMVEUmQ2gWKUgAAAD3+f0bM1UiOFgiPmJSa4syUHdCWnk+VXLj6fGXpLdGWXUAAP9meJFSYnrS2eWKma1/f3+rtsZuiKj2uVlVVap0hJszQljd4+40SmlMZ4hVbo7FzdpZc5MAf39EXoD///8AVVVYaoVme5sAAH+LqMWjrr61wM/BmFaqv+m/v9/eqFe4klSxjVTa2v/G4v+CcFL/x1p/obt/ka1/jqPf//9oXk1fco3/v/9IZIdKYn9DX4OUqr9AXH5DWHdVVVVARUw9W38/P38A////0lsCHUIBGj0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADmIr8sAAAAgHRSTlP+/gD//v7+av6lpv///wH/////Av8s/wP/+f/bil7/TgKrAQP/LwIa////DAj///8HCf//Hhz/CP//BK+CwgzDmAP+1gQB////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIFj0NoAAAGsSURBVHjadZOJUttADIYlrbS2cRw7JibkDuFo6d1ytNBCT2jf/4mq3XVwPDj/jKW1/k+rxDMCchpRh0IRXDgjquZRW6cfiPo1sKLlXfxMv6M1PXjgJ81i6FD89V7vANqnGezQ0ZtVH0a0jHcBENEIVrffd/oQX+mICuwu38JSgbkDrKrtuYKFmQIR1Ka1W4eQIQkAcG5Sk7OWGJE1ZmlqemzhyANiOTbGDBkEyrKMGfBQ3/MngEV4YUwKwjdq9BD43L2y2KQGLJbqnDAPNQ0sQ2rMufY9AcJZaDVOOeYaD7EBWJgH2upH64/529OYaVU2AAu6GugEvXwiSi9cVwCsBwo3Q918olnP19gC9Dzx1w/wpc8mawDxfm30/uUB9F3cAIwnm8bU5RKlAdAD3lig+E9iClQCN4AT4zD8eXSfZDJ+P3bFLQARiqLw56woYjk4+FQD1QZoSYHHVyiRAh+n3cDFu184rgj+NDNawNsvGhM6hv7ZOum8Qp/pC9oH3Y3Xe9yF4PRUl0Y3a02fv42fjRFJtD/spu7o5fxHsretJKrI+WG7+8dd6+99+g9mbRtgFd0TWgAAAABJRU5ErkJggg==
 // @icon64                  data:image/png;base64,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
@@ -159,20 +159,33 @@
         return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
     }
 
+    function bilibiliCdnPriority(parsed) {
+        const host = parsed.hostname.toLowerCase();
+        if (parsed.port === '4483' || host.includes('mcdn') || host.includes('pcdn') || host.includes('szbdyd')) {
+            return 2;
+        }
+        return host.startsWith('upos-') ? 0 : 1;
+    }
+
     function safeMediaUrls(item) {
         const values = [
             item?.baseUrl || item?.base_url,
             ...((item?.backupUrl || item?.backup_url) || []),
         ];
-        return [...new Set(values)].filter(value => {
+        const valid = [];
+        for (const value of new Set(values)) {
             try {
                 const parsed = new URL(value);
-                return parsed.protocol === 'https:' &&
-                    (parsed.port === '' || parsed.port === '443' || parsed.port === '4483');
+                if (parsed.protocol === 'https:' &&
+                    (parsed.port === '' || parsed.port === '443' || parsed.port === '4483')) {
+                    valid.push({ value, priority: bilibiliCdnPriority(parsed), index: valid.length });
+                }
             } catch {
-                return false;
+                // ignore malformed candidate URL
             }
-        }).slice(0, 3);
+        }
+        valid.sort((a, b) => a.priority - b.priority || a.index - b.index);
+        return valid.map(entry => entry.value).slice(0, 3);
     }
 
     async function fetchJson(url, signal) {
@@ -435,7 +448,7 @@
                 task.controller.signal.removeEventListener('abort', onAbort);
                 if (prefetchTask === task) prefetchTask = null;
             }
-        }, 650);
+        }, 0);
     }
 
     function showToast(message, kind = '') {

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string] $Version = '',
     [string] $SourceRoot = 'D:\Apps\MPV-WebLab',
@@ -66,11 +66,12 @@ $runtimeDirectories = @(
     'yt-dlp-weblab-wrapper'
 )
 $excludedDirectoryNames = @(
-    'cache', 'credentials', 'temp', 'watch_later', 'bin', 'obj', 'publish'
+    'cache', 'credentials', 'temp', 'watch_later', 'bin', 'obj', 'publish', 'disabled-scripts'
 )
 $excludedFileNames = @(
     '*.bak', '*.log', '*.pdb', '*.tmp', '*.lock', '*-cookies.txt', 'bilibili-cookies.txt',
-    'youtube-cookies.txt', 'argv-recorder.exe', 'native-host-manifest-firefox.json'
+    'youtube-cookies.txt', 'argv-recorder.exe', 'native-host-manifest-firefox.json',
+    'autoload.lua', 'playlistmanager.lua', 'implay.conf'
 )
 foreach ($directory in $runtimeDirectories) {
     $source = Join-Path $SourceRoot $directory
@@ -87,7 +88,22 @@ foreach ($directory in $runtimeDirectories) {
 $playerConfig = Join-Path $repositoryRoot 'mpv\weblab'
 if (Test-Path -LiteralPath $playerConfig -PathType Container) {
     $payloadConfig = Join-Path $payloadRoot 'portable_config'
-    Copy-Item -LiteralPath (Join-Path $playerConfig 'input.conf') -Destination $payloadConfig -Force
+    foreach ($cfgName in @('mpv.conf', 'profiles.conf', 'input.conf')) {
+        Copy-Item -LiteralPath (Join-Path $playerConfig $cfgName) -Destination $payloadConfig -Force
+    }
+    $payloadScripts = Join-Path $payloadConfig 'scripts'
+    Copy-Item -LiteralPath (Join-Path $playerConfig 'modernz-weblab.lua') -Destination (Join-Path $payloadScripts 'modernz.lua') -Force
+    foreach ($scriptName in @(
+        'persist-properties.lua', 'firequalizer15.lua', 'weblab-network-recovery.lua', 'weblab-playlist-resume.lua',
+        'weblab-audio-menu.lua', 'weblab-subtitle-menu.lua', 'weblab-playlist-menu.lua',
+        'weblab-quality-menu.lua', 'weblab-download-menu.lua', 'weblab-chapter-menu.lua'
+    )) {
+        Copy-Item -LiteralPath (Join-Path $playerConfig $scriptName) -Destination $payloadScripts -Force
+    }
+    foreach ($biliScript in @('bilibili-vod-quality.lua', 'bilibili-danmaku.lua')) {
+        Copy-Item -LiteralPath (Join-Path $repositoryRoot "mpv\$biliScript") -Destination $payloadScripts -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $playerConfig 'weblab-persist-properties.py') -Destination (Join-Path $payloadConfig 'weblab-tools') -Force
     $presetDirectory = New-Item -ItemType Directory -Path (Join-Path $payloadConfig 'vs') -Force
     Copy-Item -Path (Join-Path $playerConfig 'vs\*.vpy') -Destination $presetDirectory.FullName -Force
 }
@@ -114,7 +130,12 @@ $allowedRootExtensions = @(
 $allowedRootNames = @('COPYING', 'LICENSE', 'LICENSE.txt')
 $excludedRootNames = @(
     'register-native-host.ps1',
-    'ReShade.log', 'ReShade2.log', 'ReShade3.log', 'ReShade4.log', 'ReShade5.log'
+    'opengl32.dll', 'ReShade.ini', '着色器reshade.md', 'DefaultPreset.ini', 'Configuration 1.ini',
+    'ReShade.log', 'ReShade2.log', 'ReShade3.log', 'ReShade4.log', 'ReShade5.log',
+    'mpvlegacy.dll', 'mpv-1.dll', 'mpvold-2.dll', 'ImPlay.exe',
+    'LAVSplitter.ax', 'LAVVideo.ax', 'LAVAudio.ax', 'LAVFilters.Dependencies.manifest',
+    'avcodec-lav-61.dll', 'avformat-lav-61.dll', 'avfilter-lav-10.dll', 'avutil-lav-59.dll',
+    'swscale-lav-8.dll', 'swresample-lav-5.dll', 'IntelQuickSyncDecoder.dll'
 )
 foreach ($file in Get-ChildItem -LiteralPath $SourceRoot -File) {
     if ($allowedRootExtensions -notcontains $file.Extension.ToLowerInvariant() -and
